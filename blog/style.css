@@ -1,0 +1,75 @@
+/* Shared styling for the blog, matching the design tokens in the main site's index.html. */
+:root {
+  --bg: #f4f5f6;
+  --surface: #ffffff;
+  --ink: #15191e;
+  --muted: #59626d;
+  --line: #d9dde2;
+  --accent: #0b6f7c;
+  --accent-soft: #d6ecef;
+  --display: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1114; --surface: #151a1f; --ink: #e7eaed; --muted: #97a1ab; --line: #262d34;
+    --accent: #6cc9d4; --accent-soft: #15333a; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--body); font-size: 16px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+a { color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+.wrap { max-width: 760px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+h1, h2, h3, h4 { font-family: var(--display); font-weight: 600; text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+p { margin: 0; }
+.label { font-family: var(--mono); font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+
+/* Header / nav */
+.site-nav { padding-block: 28px; display: flex; justify-content: space-between; align-items: center; gap: 16px; border-bottom: 1px solid var(--line); }
+.site-nav .home { font-family: var(--mono); font-size: 0.85rem; font-weight: 500; }
+.site-nav .back { font-family: var(--mono); font-size: 0.85rem; }
+
+header.blog-head { padding-block: 48px 32px; display: grid; gap: 14px; }
+header.blog-head h1 { font-size: clamp(2.1rem, 5vw, 2.8rem); line-height: 1.1; }
+header.blog-head .lede { color: var(--muted); max-width: 62ch; }
+
+/* Post list */
+.post-list { display: grid; gap: 28px; padding-block: 8px 64px; }
+.post-card { display: grid; gap: 8px; padding-block: 24px; border-top: 1px solid var(--line); }
+.post-card:first-child { border-top: none; }
+.post-card .meta { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; }
+.post-card h2 { font-size: 1.4rem; }
+.post-card h2 a { color: var(--ink); text-decoration: none; }
+.post-card h2 a:hover { color: var(--accent); }
+.post-card .summary { color: var(--muted); max-width: 62ch; }
+.tags { display: flex; gap: 8px; flex-wrap: wrap; }
+.tag { font-family: var(--mono); font-size: 0.72rem; color: var(--accent); background: var(--accent-soft); padding: 2px 8px; border-radius: 4px; }
+.empty { color: var(--muted); padding-block: 32px; }
+
+/* Post article */
+article.post { padding-block: 40px 72px; }
+article.post .post-meta { font-family: var(--mono); font-size: 0.82rem; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; }
+article.post h1.post-title { font-size: clamp(1.9rem, 4.5vw, 2.6rem); line-height: 1.15; margin-bottom: 20px; }
+.prose { display: grid; gap: 18px; }
+.prose h2 { font-size: 1.5rem; margin-top: 10px; }
+.prose h3 { font-size: 1.2rem; }
+.prose p, .prose li { font-size: 1rem; }
+.prose ul, .prose ol { margin: 0; padding-left: 1.4em; display: grid; gap: 6px; }
+.prose a { font-weight: 500; }
+.prose img { max-width: 100%; border-radius: 8px; display: block; }
+.prose figcaption { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
+.prose blockquote { margin: 0; padding-left: 16px; border-left: 2px solid var(--accent); color: var(--muted); }
+.prose code { font-family: var(--mono); font-size: 0.88em; background: var(--accent-soft); padding: 2px 5px; border-radius: 4px; }
+.prose pre { margin: 0; padding: 16px 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); overflow-x: auto; }
+.prose pre code { background: none; padding: 0; font-size: 0.85rem; line-height: 1.6; }
+.prose hr { border: none; border-top: 1px solid var(--line); margin: 6px 0; }
+.prose table { border-collapse: collapse; width: 100%; }
+.prose th, .prose td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; font-size: 0.92rem; }
+
+footer.site-footer { padding-block: 28px 48px; font-size: 0.8rem; color: var(--muted); border-top: 1px solid var(--line); }
+
+@media (max-width: 600px) {
+  header.blog-head { padding-block: 36px 24px; }
+}
