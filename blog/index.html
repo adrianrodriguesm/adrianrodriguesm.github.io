@@ -23,30 +23,54 @@
     <p class="lede">Progress on Cerberus and notes from rendering research, as I work through them.</p>
   </header>
 
-  <div class="post-list" id="post-list"></div>
+  <div id="post-list"></div>
 </div>
 
 <footer class="site-footer"><div class="wrap">&copy; 2026 Adrian Rodrigues</div></footer>
 
 <script src="posts.js"></script>
 <script>
-var list = document.getElementById('post-list');
+var root = document.getElementById('post-list');
 var sorted = POSTS.slice().sort(function (a, b) { return a.date < b.date ? 1 : -1; });
 
+function postHref(post) {
+  return post.url ? post.url : 'post.html?slug=' + encodeURIComponent(post.slug);
+}
+
+function cardHTML(post) {
+  var tags = (post.tags || []).map(function (t) { return '<span class="tag">' + t + '</span>'; }).join('');
+  return '<div class="post-card">' +
+    '<div class="meta"><span>' + post.date + '</span></div>' +
+    '<h2><a href="' + postHref(post) + '">' + post.title + '</a></h2>' +
+    '<p class="summary">' + post.summary + '</p>' +
+    '<div class="tags">' + tags + '</div>' +
+    '</div>';
+}
+
 if (sorted.length === 0) {
-  list.innerHTML = '<p class="empty">No posts yet.</p>';
+  root.innerHTML = '<p class="empty">No posts yet.</p>';
 } else {
+  var byCategory = {};
   sorted.forEach(function (post) {
-    var card = document.createElement('div');
-    card.className = 'post-card';
-    var tags = (post.tags || []).map(function (t) { return '<span class="tag">' + t + '</span>'; }).join('');
-    card.innerHTML =
-      '<div class="meta"><span>' + post.date + '</span></div>' +
-      '<h2><a href="post.html?slug=' + encodeURIComponent(post.slug) + '">' + post.title + '</a></h2>' +
-      '<p class="summary">' + post.summary + '</p>' +
-      '<div class="tags">' + tags + '</div>';
-    list.appendChild(card);
+    var cat = post.category || 'Uncategorized';
+    (byCategory[cat] = byCategory[cat] || []).push(post);
   });
+  var order = (typeof CATEGORIES !== 'undefined' ? CATEGORIES : Object.keys(byCategory));
+  order.concat(Object.keys(byCategory).filter(function (c) { return order.indexOf(c) === -1; }))
+    .filter(function (cat, i, arr) { return byCategory[cat] && arr.indexOf(cat) === i; })
+    .forEach(function (cat) {
+      var section = document.createElement('section');
+      section.className = 'post-category';
+      var heading = document.createElement('h2');
+      heading.className = 'category-head';
+      heading.textContent = cat;
+      section.appendChild(heading);
+      var list = document.createElement('div');
+      list.className = 'post-list';
+      list.innerHTML = byCategory[cat].map(cardHTML).join('');
+      section.appendChild(list);
+      root.appendChild(section);
+    });
 }
 </script>
 </body>

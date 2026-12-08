@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Understanding the GPU — Part III: Execution Efficiency, Branching &amp; Divergence · Adrian Rodrigues</title>
+<meta name="description" content="Why a GPU can have high occupancy and still perform poorly: execution masks, branch divergence, workload coherence, subgroup compaction and an evidence-driven profiling workflow.">
+<link rel="canonical" href="https://adrianrodriguesm.com/blog/posts/understanding-the-gpu-part-3.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Understanding the GPU — Part III: GPU Execution Efficiency, Branching &amp; Divergence">
+<meta property="og:description" content="Why a GPU can have high occupancy and still perform poorly: execution masks, branch divergence and workload coherence.">
+<meta property="og:url" content="https://adrianrodriguesm.com/blog/posts/understanding-the-gpu-part-3.html">
+<meta property="og:site_name" content="Adrian Rodrigues">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Understanding the GPU — Part III: GPU Execution Efficiency, Branching &amp; Divergence">
+<meta name="twitter:description" content="Why a GPU can have high occupancy and still perform poorly, with an interactive branch-divergence simulator.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../article.css">
+<link rel="stylesheet" media="(prefers-color-scheme: light)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-light.min.css">
+<link rel="stylesheet" media="(prefers-color-scheme: dark)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+</head>
+<body>
+<div class="wrap article">
+  <nav class="site-nav">
+    <a class="home" href="../../index.html">&larr; Adrian Rodrigues</a>
+    <a class="back" href="../index.html">All posts</a>
+  </nav>
+
+  <header class="article-head">
+    <div class="series-eyebrow">Understanding the GPU · Part III of III</div>
+    <h1>GPU Execution Efficiency: Branching &amp; Divergence</h1>
+    <p class="subtitle">From the logical programming model to the physical hardware.</p>
+    <div class="article-meta">
+      <span>2026-12-08</span>
+      <span>~16 min read</span>
+      <span class="tag">Graphics &amp; GPU Fundamentals</span>
+      <span class="tag">Performance Engineering</span>
+    </div>
+  </header>
+
+  <div class="main-q">
+    <div class="label">Main question</div>
+    <p>Why can a GPU have high occupancy and still perform poorly?</p>
+  </div>
+
+  <div class="toc">
+    <div class="label">Contents</div>
+    <ol>
+      <li><a href="#uniform">Uniform vs. divergent branching</a></li>
+      <li><a href="#masks">Execution masks</a></li>
+      <li><a href="#notbad">Branching is not inherently bad</a></li>
+      <li><a href="#occvsexec">Occupancy vs. execution utilization</a></li>
+      <li><a href="#coherence">Workload coherence</a></li>
+      <li><a href="#subgroup">Subgroup operations &amp; atomics</a></li>
+      <li><a href="#profiling2">Profiling execution efficiency</a></li>
+      <li><a href="#demos">Interactive demonstrations</a></li>
+      <li><a href="#next">What's next</a></li>
+      <li><a href="#refs">References</a></li>
+    </ol>
+  </div>
+
+  <article class="prose" id="post">
+
+<h2 id="uniform">Uniform vs. divergent branching</h2>
+<p>Parts I and II established that a warp's threads share one program counter and one instruction stream. That raises an obvious question for any shader with an <code>if</code> in it: what happens when threads in the same warp disagree about which branch to take?</p>
+<pre><code class="language-cpp">if (IsVisible(meshlet))
+{
+    ProcessVisibleMeshlet();
+}
+else
+{
+    ProcessOccludedMeshlet();
+}</code></pre>
+<p>In a GPU-driven culling pass like this one, visibility is data-dependent — neighboring meshlets in the buffer can easily differ. A <strong>uniform branch</strong> is one where every thread in the warp evaluates the condition the same way; the warp as a whole simply takes one path, and the other path never executes for that warp at all. A <strong>divergent branch</strong> is one where threads in the same warp disagree — some see the meshlet as visible, others don't — and the hardware has no choice but to execute both paths, one after another, for this warp.</p>
+
+<h2 id="masks">Execution masks</h2>
+<p>The mechanism behind this is the <strong>active-lane mask</strong>: a per-warp bitmask recording which lanes should actually retire the current instruction's results. An eight-lane example with four threads taking path A and four taking path B:</p>
+<div class="diagram"><pre>Path A:   [ X  X  X  X  -  -  -  - ]
+Path B:   [ -  -  -  -  X  X  X  X ]</pre></div>
+<p>The warp executes path A's instructions with lanes 4–7 masked off — those lanes are physically still occupying execution-unit slots, just discarding their results — then executes path B's instructions with lanes 0–3 masked off. Once both paths finish, the warp <strong>reconverges</strong>: the mask returns to "all lanes active" and every thread proceeds together again. This is the same subgroup width from Part I, now carrying a second kind of state beyond thread IDs: which of its logical lanes are live for the instruction currently issuing. Masked-off lanes are a hardware/scheduling-level fact, invisible from inside the shader — your GLSL code has no way to ask "was I masked this instruction," it only sees the result as if its own path ran alone.</p>
+
+<h2 id="notbad">Branching is not inherently bad</h2>
+<p>It's easy to walk away from execution masks with "avoid branches," which overcorrects. A <strong>uniform</strong> branch costs nothing extra — the warp just skips a path it was never going to take, the same as a CPU branch that's always taken. <strong>Early rejection</strong> and <strong>early exit</strong> patterns — bail out of a loop or a whole invocation once further work is provably useless — are a net win whenever the skipped work would have cost more than the branch itself, which for anything beyond a few instructions is the common case. Compilers also have tools short of a real branch: <strong>predication</strong> computes both results and selects between them with a conditional move, trading a branch for guaranteed extra arithmetic — useful when the two paths are cheap and nearly balanced, counterproductive when one path is expensive and rarely taken.</p>
+<p>The real trade-off is between divergence cost and avoided work, and the two paths rarely cost the same. A 16-thread/16-thread split where path A is one instruction and path B is sixteen instructions is not symmetric: most of the warp's time goes to covering path B regardless of the split, and avoiding that branch by always running both paths unconditionally would be far worse than the divergence itself. Treat "is this branch worth it" as a measured question about your specific condition and your specific two paths, not a style rule.</p>
+<p>A counter-intuitive consequence of the lane-slot model below: for two <em>equally</em> expensive nonempty paths, a lopsided 31/1 split produces the same lane-slot efficiency as a balanced 16/16 split — 50% either way. Both splits still issue both paths in full (any split other than 0/32 or 32/0 does), so the "available lane slots" denominator is identical, and the "useful lane operations" numerator only depends on <em>how many</em> threads took each path, not on how the 32 are divided between them. This is a property of this simplified, equal-cost model specifically — real compilers can sometimes predicate away a near-uniform branch instead of masking it, and real hardware cost can depend on which specific lanes diverge, not just the count on each side, so treat the model's 50% as illustrative rather than as a performance prediction.</p>
+
+<h2 id="occvsexec">Occupancy vs. execution utilization</h2>
+<p>Part II's occupancy is a <em>residency</em> number: how many warps the SM is holding resources for for, out of how many it could hold. It says nothing about what fraction of those warps' lane slots are actually doing useful work on any given cycle. Four more terms separate residency from throughput:</p>
+<div class="tree">
+  <div class="col"><h4>Residency</h4><ul><li>Resident waves — holding SM resources</li><li>Eligible waves — ready to issue right now</li></ul></div>
+  <div class="col"><h4>Throughput</h4><ul><li>Active lanes — unmasked lanes in the issuing instruction</li><li>Arithmetic utilization — useful ALU work done vs. available</li><li>Execution / memory throughput — the underlying unit's actual bandwidth used</li></ul></div>
+</div>
+<p>This is exactly why 100% occupancy and poor performance can coexist: every warp slot can be full, every warp eligible and issuing every cycle, and still have most of those issued instructions running with half their lanes masked off by a badly-balanced divergent branch. Occupancy guarantees the scheduler has plenty of warps to choose from; it guarantees nothing about how much of each chosen warp's instruction is actually useful.</p>
+
+<h2 id="coherence">Workload coherence</h2>
+<p>If divergence cost comes from threads in the same warp disagreeing, the lever is obvious: make threads that are likely to agree land in the same warp. <strong>Workload coherence</strong> — sorting or binning similar work together before dispatch — improves three things at once: control-flow coherence (warps agree on branches more often), memory locality (neighboring work tends to touch neighboring data, feeding Part II's coalescing), and lane utilization generally.</p>
+<p>In meshlet culling, sorting or bucketing meshlets by spatial proximity before the visibility pass tends to make neighboring meshlets share a visibility verdict more often than a random order would, for the simple reason that visibility itself has spatial locality — meshlets near each other tend to be on the same side of the frustum or occluder. Material evaluation benefits similarly: grouping fragments by material before shading, as several deferred and visibility-buffer renderers do, keeps a warp's threads running the same shader path instead of a warp-per-pixel mix of materials each branching differently. Ray tracing is the sharpest version of this problem — rays that scatter after one bounce can diverge wildly in both control flow and the memory they touch, which is precisely why ray-sorting and coherent-batch techniques exist in modern path tracers. GPU-driven rendering as a whole leans on this idea at every stage: cull, sort, and bin on the GPU specifically so that the expensive shading work downstream sees coherent batches rather than raw scene order.</p>
+
+<h2 id="subgroup">Subgroup operations and atomics</h2>
+<p>Subgroup operations let the 32 (or 64) threads already executing together exchange information through registers, without touching shared memory or a barrier. A <strong>ballot</strong> asks every active lane for a one-bit answer and returns the combined bitmask to all of them; a <strong>broadcast</strong> sends one lane's value to every other lane; a <strong>reduction</strong> combines every lane's value (sum, min, max, ...) into one result all lanes receive; a <strong>prefix</strong> (scan) operation gives each lane the combined result of only the lanes before it; and <strong>compaction</strong> uses a prefix sum over a ballot to pack the subset of "active" lanes into a dense, contiguous output with no gaps.</p>
+<p>A concrete use: suppose a warp has just culled 32 meshlets and wants to append the visible ones to a global output list.</p>
+<pre><code class="language-cpp">// Per-lane: one atomic add per thread, even if most lanes are invisible
+if (isVisible) {
+    uint slot = atomicAdd(visibleCount, 1);
+    OutputList[slot] = meshletIndex;
+}
+
+// Subgroup-aggregated: one atomic add per warp
+bool isVisible = /* ... */;
+uvec4 ballot = subgroupBallot(isVisible);
+uint laneOffset = subgroupBallotExclusiveBitCount(ballot);
+uint visibleInWarp = subgroupBallotBitCount(ballot);
+uint warpBase;
+if (subgroupElect()) warpBase = atomicAdd(visibleCount, visibleInWarp);
+warpBase = subgroupBroadcastFirst(warpBase);
+if (isVisible) OutputList[warpBase + laneOffset] = meshletIndex;</code></pre>
+<p>The per-lane version issues up to 32 atomic adds to the same counter from one warp — real contention, since every one of those adds has to serialize against the others at the memory system. The aggregated version issues exactly one atomic add per warp, with the within-warp distribution handled entirely through fast subgroup operations; <code>subgroupBallotExclusiveBitCount</code> gives each visible lane its own compacted offset, and <code>subgroupBroadcastFirst</code> hands the single warp-wide base index to every lane that needs it. This doesn't eliminate atomic contention across different warps and SMs targeting the same counter — it reduces how many atomics a single warp contributes, which is the lever actually available at this scope. This is a conceptual sketch of the pattern, not a drop-in replacement for whatever compaction scheme a specific renderer already uses — real GPU-driven pipelines typically push this further with per-workgroup or per-dispatch aggregation on top.</p>
+
+<h2 id="profiling2">Profiling execution efficiency</h2>
+<p>Low active-lane efficiency, arithmetic bottlenecks, memory stalls and atomic contention each tend to leave a different signature. Divergence and low active-lane efficiency show up as high occupancy with low ALU utilization — exactly the combination this article's main question points at. A genuine arithmetic bottleneck shows up as high ALU utilization with execution throughput near the hardware's ceiling — there, more occupancy wouldn't help, because the unit is already saturated with useful work. Memory stalls look the way Part II described: low cache hit rates, high occupancy, low ALU utilization, because the warps are mostly waiting rather than computing. Atomic contention tends to show up as a specific stall category tied to one or a few addresses, distinguishable from general memory stalls on tools that break stalls down by cause.</p>
+<p>None of these signatures is proof on its own — they're the start of the same loop every scenario in this series has pointed toward:</p>
+<div class="diagram"><pre>Measure
+  ↓
+Identify a potential bottleneck
+  ↓
+Form a hypothesis
+  ↓
+Modify the implementation
+  ↓
+Measure again</pre></div>
+<p>Change one variable at a time — the sort order feeding a dispatch, the branch structure, the aggregation scope of an atomic — and re-measure before drawing a conclusion. A profiler tells you where the GPU spent cycles; it never tells you, by itself, which of several plausible causes is the real one until you've tested a change against it.</p>
+
+<h2 id="demos">Interactive demonstrations</h2>
+
+<div class="demo" id="branch-demo">
+  <div class="demo-eyebrow">Interactive — branch divergence</div>
+  <h4>Branch divergence simulator</h4>
+  <p class="demo-intro">One 32-thread warp. Each thread takes path A or path B. Compare a uniform branch with a divergent one, and see how lane-slot efficiency depends on both the split and each path's cost.</p>
+  <div class="controls">
+    <label>Threads taking path A <output id="bno">16</output><input id="bn" type="range" min="0" max="32" value="16"></label>
+    <label>Instructions in path A<select id="ba"><option>1</option><option selected>4</option><option>8</option><option>16</option></select></label>
+    <label>Instructions in path B<select id="bb"><option>1</option><option selected>4</option><option>8</option><option>16</option></select></label>
+  </div>
+  <div class="actions"><button id="bu">Uniform A (32/0)</button><button id="bm">Split 16 / 16</button><button id="be">Nearly uniform (31/1)</button></div>
+  <h4 style="font-size:.9rem">Path A execution mask</h4>
+  <div class="lanes" id="bla"></div>
+  <h4 style="font-size:.9rem">Path B execution mask</h4>
+  <div class="lanes" id="blb"></div>
+  <div class="stats" id="bst"></div>
+  <pre class="formula" id="bf"></pre>
+  <p class="callout" id="bmsg"></p>
+  <p class="note">Toy model: divergent paths execute serially with masks; equal instruction cost assumed unless you change it above; no predication, no branch overhead. Lane-slot efficiency is an educational ratio, not a measured hardware counter or a time prediction.</p>
+</div>
+
+<h2 id="next">What's next</h2>
+<p>This series has stayed inside compute dispatches on purpose, to build one consistent mental model — dispatch → workgroup → warp → lane — before complicating it. The graphics pipeline reuses almost all of this machinery, but adds fixed-function stages and a different invocation model on top: draw calls instead of dispatches, vertex-shader invocations instead of a flat thread grid, primitive assembly and rasterization turning triangles into covered pixels, fragment-shader invocations running in 2×2 <strong>pixel quads</strong> specifically so derivatives work, <strong>helper invocations</strong> that run a fragment shader without writing a visible pixel just to make that derivative math correct, and Early-Z/Late-Z deciding when occluded fragments get discarded relative to the shader that would have run on them. A planned Part IV — <strong>Understanding the Rasterization Pipeline</strong> — will build that mapping the same way this series built the compute one: concept, visualization, interactive experiment, real hardware.</p>
+
+<h2 id="refs">References</h2>
+<ul class="refs">
+  <li><a href="https://docs.vulkan.org/guide/latest/subgroups.html">Vulkan Guide — Subgroups</a><span class="src">Khronos Group — ballot, broadcast, reduction and scan operations</span></li>
+  <li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA C++ Best Practices Guide</a><span class="src">NVIDIA — control-flow and divergence guidance</span></li>
+  <li><a href="https://gpuopen.com/learn/occupancy-explained/">Occupancy Explained</a><span class="src">AMD GPUOpen — occupancy vs. execution utilization</span></li>
+  <li><a href="https://developer.nvidia.com/nsight-graphics">NVIDIA Nsight Graphics</a><span class="src">Documentation — divergence and active-lane metrics</span></li>
+  <li><a href="https://devblogs.microsoft.com/pix/hardware-counters-in-gpu-captures/">Hardware Counters in GPU Captures</a><span class="src">Microsoft PIX developer blog</span></li>
+</ul>
+
+  </article>
+
+  <div class="series-list">
+    <div class="label">Understanding the GPU</div>
+    <ol>
+      <li><a href="understanding-the-gpu-part-1.html">Part I — GPU Architecture: From Software to Hardware</a></li>
+      <li><a href="understanding-the-gpu-part-2.html">Part II — GPU Memory, Occupancy &amp; Performance Profiling</a></li>
+      <li><strong>Part III — GPU Execution Efficiency: Branching &amp; Divergence</strong> <span class="here">(this article)</span></li>
+    </ol>
+  </div>
+  <div class="series-nav">
+    <a href="understanding-the-gpu-part-2.html"><span class="dir">Previous</span><span class="ttl">← Part II — Memory &amp; Occupancy</span></a>
+    <span></span>
+  </div>
+</div>
+
+<footer class="site-footer"><div class="wrap">&copy; 2026 Adrian Rodrigues</div></footer>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+<script>
+// Branch divergence simulator (ported from the prototype)
+(() => {
+  const $ = id => document.getElementById(id);
+  const stat = (a, b) => `<div class="stat"><span>${a}</span><strong>${b}</strong></div>`;
+  function draw() {
+    const n = +$('bn').value, a = +$('ba').value, b = +$('bb').value;
+    const issued = (n ? a : 0) + (n < 32 ? b : 0);
+    const use = n * a + (32 - n) * b;
+    const slots = 32 * issued;
+    const eff = slots ? 100 * use / slots : 0;
+    $('bno').textContent = n;
+    $('bla').innerHTML = Array.from({ length: 32 }, (_, i) => `<span class="lane ${i < n ? 'a' : 'off'}"></span>`).join('');
+    $('blb').innerHTML = Array.from({ length: 32 }, (_, i) => `<span class="lane ${i >= n ? 'b' : 'off'}"></span>`).join('');
+    $('bst').innerHTML = stat('Paths issued', n > 0 && n < 32 ? 2 : 1) + stat('Wave instructions', issued) + stat('Useful lane operations', use) + stat('Lane-slot efficiency', eff.toFixed(1) + '%');
+    $('bf').textContent = `Useful lane operations = ${n} × ${a} + ${32 - n} × ${b} = ${use}
+Available lane slots = 32 × ${issued} = ${slots}
+Efficiency = ${use} / ${slots || 1} = ${eff.toFixed(1)}%`;
+    $('bmsg').textContent = (n === 0 || n === 32)
+      ? 'Uniform branch: only one path executes for this warp — no divergence cost at all.'
+      : 'Divergent branch: both paths execute, each with a different active-lane mask. Note that this alone does not change occupancy — it changes how much of each issued instruction is useful.';
+  }
+  ['bn', 'ba', 'bb'].forEach(id => $(id).addEventListener('input', draw));
+  [['bu', 32], ['bm', 16], ['be', 31]].forEach(([id, n]) => $(id).onclick = () => { $('bn').value = n; draw(); });
+  draw();
+})();
+</script>
+</body>
+</html>

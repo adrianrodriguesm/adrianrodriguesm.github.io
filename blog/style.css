@@ -36,7 +36,10 @@ header.blog-head h1 { font-size: clamp(2.1rem, 5vw, 2.8rem); line-height: 1.1; }
 header.blog-head .lede { color: var(--muted); max-width: 62ch; }
 
 /* Post list */
-.post-list { display: grid; gap: 28px; padding-block: 8px 64px; }
+.post-category { padding-block: 28px 8px; border-top: 1px solid var(--line); }
+.post-category:first-child { border-top: none; padding-top: 8px; }
+.category-head { font-size: 1.1rem; color: var(--muted); margin-bottom: 4px; }
+.post-list { display: grid; gap: 28px; padding-block: 8px 36px; }
 .post-card { display: grid; gap: 8px; padding-block: 24px; border-top: 1px solid var(--line); }
 .post-card:first-child { border-top: none; }
 .post-card .meta { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; }

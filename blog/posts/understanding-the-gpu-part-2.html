@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Understanding the GPU — Part II: Memory, Occupancy &amp; Profiling · Adrian Rodrigues</title>
+<meta name="description" content="What limits the amount of work a GPU can keep resident, and how memory behavior affects performance: registers, shared memory, occupancy scenarios, caching, coalescing and GPU profiling.">
+<link rel="canonical" href="https://adrianrodriguesm.com/blog/posts/understanding-the-gpu-part-2.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Understanding the GPU — Part II: GPU Memory, Occupancy &amp; Performance Profiling">
+<meta property="og:description" content="What limits the amount of work a GPU can keep resident, and how memory behavior affects performance.">
+<meta property="og:url" content="https://adrianrodriguesm.com/blog/posts/understanding-the-gpu-part-2.html">
+<meta property="og:site_name" content="Adrian Rodrigues">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Understanding the GPU — Part II: GPU Memory, Occupancy &amp; Performance Profiling">
+<meta name="twitter:description" content="Registers, shared memory, occupancy scenarios, caching, coalescing and GPU profiling, with interactive demos.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../article.css">
+<link rel="stylesheet" media="(prefers-color-scheme: light)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-light.min.css">
+<link rel="stylesheet" media="(prefers-color-scheme: dark)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+</head>
+<body>
+<div class="wrap article">
+  <nav class="site-nav">
+    <a class="home" href="../../index.html">&larr; Adrian Rodrigues</a>
+    <a class="back" href="../index.html">All posts</a>
+  </nav>
+
+  <header class="article-head">
+    <div class="series-eyebrow">Understanding the GPU · Part II of III</div>
+    <h1>GPU Memory, Occupancy &amp; Performance Profiling</h1>
+    <p class="subtitle">From the logical programming model to the physical hardware.</p>
+    <div class="article-meta">
+      <span>2026-12-08</span>
+      <span>~19 min read</span>
+      <span class="tag">Graphics &amp; GPU Fundamentals</span>
+      <span class="tag">Performance Engineering</span>
+    </div>
+  </header>
+
+  <div class="main-q">
+    <div class="label">Main question</div>
+    <p>What limits the amount of work a GPU can keep resident, and how does memory behavior affect performance?</p>
+  </div>
+
+  <div class="toc">
+    <div class="label">Contents</div>
+    <ol>
+      <li><a href="#data">Where shader data lives</a></li>
+      <li><a href="#regs">The register file</a></li>
+      <li><a href="#shared">Shared memory</a></li>
+      <li><a href="#model">A fictional GPU resource model</a></li>
+      <li><a href="#scenA">Occupancy — 100%</a></li>
+      <li><a href="#scenB">Occupancy — register pressure</a></li>
+      <li><a href="#scenC">Occupancy — shared memory</a></li>
+      <li><a href="#hierarchy">The GPU memory hierarchy</a></li>
+      <li><a href="#coalescing">Coalescing &amp; data-oriented design</a></li>
+      <li><a href="#profiling">GPU profiling</a></li>
+      <li><a href="#demos">Interactive demonstrations</a></li>
+      <li><a href="#refs">References</a></li>
+    </ol>
+  </div>
+
+  <article class="prose" id="post">
+
+<h2 id="data">Where shader data lives</h2>
+<p>Part I ended on residency: an SM holds resident warps by committing real resources to them. This article is about what those resources actually are. Take a compute shader that reverses a 64-element block through shared memory:</p>
+<pre><code class="language-cpp">layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer In  { uint InputBuffer[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint OutputBuffer[]; };
+
+shared uint results[64];
+
+void main()
+{
+    uint localIndex = gl_LocalInvocationID.x;
+    uint globalIndex = gl_GlobalInvocationID.x;
+
+    uint value = InputBuffer[globalIndex];
+    uint result = value * 2;
+
+    results[localIndex] = result;
+
+    barrier();
+
+    OutputBuffer[globalIndex] = results[63 - localIndex];
+}</code></pre>
+<p>Four distinct places hold data in this shader, and they have very different scopes and lifetimes:</p>
+<div class="tree">
+  <div class="col"><h4>Private registers</h4><ul><li><code>localIndex</code>, <code>globalIndex</code>, <code>value</code>, <code>result</code></li><li>One copy per invocation</li><li>Physically on the SM</li></ul></div>
+  <div class="col"><h4>Shared memory</h4><ul><li><code>results[64]</code></li><li>One copy per workgroup</li><li>Visible to the whole workgroup</li></ul></div>
+  <div class="col"><h4>L1 / L2 cache</h4><ul><li>Hardware-managed</li><li>Caches recent VRAM reads</li><li>Transparent to the shader</li></ul></div>
+  <div class="col"><h4>VRAM / global memory</h4><ul><li><code>InputBuffer</code>, <code>OutputBuffer</code></li><li>Backs every buffer binding</li><li>Largest, slowest tier</li></ul></div>
+</div>
+<p>One caveat worth internalizing early: a source-level variable is not a guarantee of one physical register. The shader compiler is free to keep a short-lived value entirely in a register, spill it to memory under pressure, or eliminate it altogether if it can prove the value is never needed. <code>result</code> in this shader might live in a register for its entire short life, or might not exist as a distinct storage location at all once the compiler inlines the multiply into the store. Register allocation is the compiler's decision, informed by the whole function — not a line-by-line transcription of your variable declarations.</p>
+
+<h2 id="regs">The register file</h2>
+<p>Registers are physically part of the SM — a fixed, finite array of storage cells wired directly into the execution units, with no addressing overhead the way cache or VRAM access has. Logically, though, each register is private to one thread; thread 7's copy of <code>value</code> is invisible to thread 8, even though both live in the same physical register file.</p>
+<p>This is also why a stalled warp still costs something: when warp A stalls on a memory load (Part I), its registers are <em>not</em> freed for another warp to borrow. They stay allocated to warp A for warp A's entire residency, whether it's actively issuing instructions this cycle or stalled waiting on VRAM. Registers are reserved for the lifetime of residency, not for the lifetime of activity — which is exactly why register usage per thread determines how many warps can be resident at all, independent of whether those warps are ever all running at once.</p>
+
+<h2 id="shared">Shared memory</h2>
+<p>Shared memory is allocated once per <em>workgroup</em>, not per warp and not per thread, and every invocation in that workgroup can read and write it — including invocations that belong to a different warp than the one currently issuing. In the shader above, a 64-thread workgroup split into two Wave32 warps still shares one <code>results[64]</code> array between both warps; thread 40 (in the second warp) can read what thread 10 (in the first warp) wrote, provided the <code>barrier()</code> has actually been reached by both.</p>
+<div class="diagram"><pre>shared uint results[64]
+
+64 elements × 4 bytes = 256 bytes per workgroup</pre></div>
+<p>Two different resident workgroups on the same SM get two independent 256-byte allocations — they never alias, and one workgroup can never see another's shared memory. That independence is also a cost: shared memory is carved out of a fixed per-SM pool, so more workgroups resident at once means that pool gets divided more ways (Scenario C below makes this concrete).</p>
+<p><code>barrier()</code> is a <strong>workgroup-wide</strong> synchronization point: no invocation in the workgroup proceeds past it until every invocation has reached it. That's a strong, relatively expensive guarantee, which is why Vulkan also exposes narrower, cheaper tools scoped to a single subgroup: <strong>subgroup barriers</strong> synchronize only the warp/wave currently in flight, and <strong>subgroup operations</strong> — ballots, broadcasts, reductions, covered properly in Part III — let invocations within one warp exchange data through registers, with no shared-memory traffic and no barrier at all. Reach for a subgroup operation when the communication pattern fits inside one warp; reach for shared memory and a full barrier when it has to cross warps within the workgroup.</p>
+
+<h2 id="model">A fictional GPU resource model</h2>
+<p>To make occupancy arithmetic concrete without tying it to one vendor's exact numbers, the rest of this article uses one fictional SM, consistently, through every scenario:</p>
+<div class="diagram"><pre>Resource                     Capacity
+─────────────────────────────────────
+Logical warp size            32 threads
+Physical execution lanes     32
+Register File                1,024 32-bit registers
+Shared Memory                2,048 bytes
+Maximum resident warps       8
+Maximum resident workgroups  4</pre></div>
+<p>These are teaching numbers, not a real chip's specification sheet — chosen to make the division come out even, not to match any shipping GPU.</p>
+
+<h2 id="scenA">Occupancy — Scenario A: 100%</h2>
+<p>A workgroup of 64 threads, 4 registers per thread, 256 bytes of shared memory per workgroup — the exact shader above, with a modest register budget.</p>
+<div class="diagram"><pre>Registers per workgroup:        64 × 4 = 256
+Register-limited workgroups:    1,024 / 256 = 4
+Shared-memory-limited workgroups: 2,048 / 256 = 8
+Architectural maximum:          min(4, 8, 4 workgroup slots) = 4 workgroups
+
+Resident warps:                 4 workgroups × 2 warps each = 8
+Occupancy:                      8 / 8 = 100%</pre></div>
+<p>Every limit — registers, shared memory, the hard 4-workgroup-slot cap — agrees on 4 resident workgroups here, which is why this scenario reaches full occupancy. That agreement is a coincidence of these particular numbers, not something to expect by default, as the next two scenarios show.</p>
+
+<h2 id="scenB">Occupancy — Scenario B: register pressure</h2>
+<p>Same workgroup, same shared memory, but the shader now needs 8 registers per thread instead of 4 — a more complex kernel, more temporaries live at once.</p>
+<div class="diagram"><pre>Registers per workgroup:        64 × 8 = 512
+Register-limited workgroups:    1,024 / 512 = 2
+Resident warps:                 2 × 2 = 4
+Occupancy:                      4 / 8 = 50%</pre></div>
+<p>Shared memory would still allow 8 workgroups (2,048 / 256), and the workgroup-slot cap would still allow 4 — but registers now admit only 2. The <em>smallest</em> of the limits always wins; the other resources being plentiful doesn't help. This is <strong>register pressure</strong>: register demand per thread high enough to cap how many warps can be resident. Its close relative, <strong>register spilling</strong>, is a different failure mode entirely — that's when the compiler can't even fit one thread's live values in the registers it's been allotted and starts spilling them to memory, which is slow regardless of occupancy. Register pressure limits how much runs at once; spilling makes each individual thread slower. A shader can suffer from either, both, or neither.</p>
+
+<h2 id="scenC">Occupancy — Scenario C: shared memory</h2>
+<p>Back to 4 registers per thread, but this workgroup now allocates the full 2,048 bytes of shared memory per workgroup.</p>
+<div class="diagram"><pre>Shared-memory-limited workgroups: 2,048 / 2,048 = 1
+Resident warps:                   1 × 2 = 2
+Occupancy:                        2 / 8 = 25%</pre></div>
+<p>Registers would permit 4 resident workgroups here, same as Scenario A — but shared memory permits only 1. Having registers to spare doesn't let a 5th workgroup borrow its way past the shared-memory wall; the two resources are allocated independently and both have to agree before a workgroup is admitted.</p>
+<table>
+<thead><tr><th>Scenario</th><th>Registers/thread</th><th>Shared mem/group</th><th>Limiting resource</th><th>Occupancy</th></tr></thead>
+<tbody>
+<tr><td>A</td><td>4</td><td>256 B</td><td>Workgroup slots (tie)</td><td>100%</td></tr>
+<tr><td>B</td><td>8</td><td>256 B</td><td>Registers</td><td>50%</td></tr>
+<tr><td>C</td><td>4</td><td>2,048 B</td><td>Shared memory</td><td>25%</td></tr>
+</tbody>
+</table>
+<p><strong>Theoretical occupancy</strong> — what these formulas compute — is the maximum the resource limits allow. <strong>Achieved occupancy</strong>, what a profiler reports from a real run, is usually lower still: it also accounts for whether enough workgroups were actually pending to fill every slot, for wave-level imbalance near the end of a dispatch, and for scheduling overhead these formulas don't model. And a crucial caveat for the rest of the series: higher occupancy is not automatically better. 100% occupancy with a workload that's bottlenecked on arithmetic throughput, not on hiding memory latency, buys you nothing — and Part III shows a case where high occupancy coexists with poor actual execution efficiency.</p>
+
+<h2 id="hierarchy">The GPU memory hierarchy</h2>
+<div class="diagram"><pre>GPU Chip
+ ├── SM 0
+ │     ├── Registers        (private per thread)
+ │     ├── Shared Memory    (private per workgroup)
+ │     └── L1 Cache         (local to this SM)
+ ├── SM 1
+ │     ├── Registers
+ │     ├── Shared Memory
+ │     └── L1 Cache
+ │
+ └── Shared L2 Cache        (visible to every SM)
+            │
+            ▼
+          VRAM</pre></div>
+<p>In this NVIDIA-shaped model, L1 is private to one SM — warp A on SM 0 and warp B on SM 1 never share an L1 line. L2 sits below every SM and is shared across all of them, which is precisely what lets two different SMs reuse the same cached data: if SM 0 already pulled a read-only buffer element into L2, SM 1 requesting the same address gets an L2 hit instead of a full VRAM round-trip, even though the two SMs never shared an L1. A cache <strong>hit</strong> means the requested data was already present at that level; a <strong>miss</strong> sends the request further down the hierarchy. <strong>Locality</strong> — the chance that a nearby or recent address is the one you ask for next — is what makes any of this pay off; truly random access patterns get little benefit from caching at any level.</p>
+<p>It's worth keeping shared memory and L1 cache conceptually separate even though they're often physically adjacent or even backed by the same SRAM on some architectures: shared memory is <strong>explicitly managed</strong> — you decide exactly what goes in and when — while a cache is <strong>hardware-managed</strong>, filled and evicted by policy, with no shader-visible control over what stays resident. Real cache hierarchies differ meaningfully between vendors and generations; this diagram is a teaching model of the NVIDIA-style layout, not a specification.</p>
+
+<h2 id="coalescing">Memory coalescing and data-oriented design</h2>
+<p>When a warp issues a load, the hardware doesn't fetch 32 individual 4-byte values one at a time — it groups the lanes' addresses into as few fixed-size memory transactions as the access pattern allows. If all 32 threads in a warp read 32 contiguous 4-byte words, the whole warp's request can be satisfied by a single transaction: every byte fetched is a byte some thread actually needed. This is a <strong>coalesced</strong> access. If instead the 32 addresses are scattered or strided, the same request needs many transactions, most of each one wasted on bytes no thread asked for.</p>
+<p>This is where <strong>spatial locality</strong> (nearby data gets accessed together) and the classic layout choice between <strong>Array of Structures (AoS)</strong> and <strong>Structure of Arrays (SoA)</strong> meet real performance. Consider meshlet bounding volumes for GPU-driven culling:</p>
+<pre><code class="language-cpp">// Array of Structures — one struct per meshlet
+struct MeshletBounds { vec3 center; float radius; vec3 coneAxis; float coneCutoff; };
+// A culling pass reading only .center and .radius still touches every
+// byte of every struct it streams past, including coneAxis/coneCutoff.
+
+// Structure of Arrays — one array per field
+struct MeshletBoundsSoA {
+    vec3  centers[];
+    float radii[];
+    vec3  coneAxes[];
+    float coneCutoffs[];
+};
+// A pass reading only centers[] and radii[] streams exactly those bytes,
+// contiguously, across every meshlet — nothing else is pulled in.</pre>
+<p>A warp culling 32 meshlets against a frustum, reading only center and radius, coalesces cleanly against the SoA layout: 32 lanes, 32 contiguous <code>vec3</code>s, one or two tight transactions. Against the AoS layout, the same 32 lanes are reading center/radius out of a wider, padded struct — still technically a strided-but-regular pattern, but one that pulls in cone-axis and cone-cutoff bytes no thread in this pass needs, wasting bandwidth on every transaction. Alignment and padding compound this: a struct padded out to a cache-line-friendly size for one access pattern can be exactly the wrong granularity for another.</p>
+<p>None of this makes SoA universally correct. A pass that genuinely needs every field of a meshlet together — building an indirect draw argument from the whole struct, say — may coalesce just as well against AoS, and pays an extra cost in SoA: four separate streams to fetch instead of one. Choose the layout the <em>actual, measured</em> access pattern of your hot passes wants, separately for frequently-accessed fields versus rarely-accessed ones if a single pass's needs are genuinely mixed — not a layout rule applied uniformly across the codebase.</p>
+
+<h2 id="profiling">GPU profiling</h2>
+<p>Everything above is measurable, and several tools expose it, each with a different angle: <a href="https://developer.nvidia.com/nsight-graphics">NVIDIA Nsight Graphics</a> and <a href="https://developer.nvidia.com/nsight-compute">Nsight Compute</a> for NVIDIA hardware counters and shader-level analysis; <a href="https://gpuopen.com/rgp/">AMD Radeon GPU Profiler</a> for wavefront occupancy and instruction timing on RDNA/GCN; <a href="https://devblogs.microsoft.com/pix/">Microsoft PIX</a> for timing and vendor hardware counters on Windows and Xbox; PlayStation's Razor GPU profiler for the equivalent on PlayStation hardware (console-NDA documentation, not publicly linkable); <a href="https://gpuopen.com/rga/">Radeon GPU Analyzer</a> for static shader analysis without running anything; and <a href="https://renderdoc.org/">RenderDoc</a> for frame capture and graphics debugging rather than hardware-counter profiling. It's worth keeping those three activities — <em>profiling</em> (measuring real hardware counters during execution), <em>static analysis</em> (predicting register/instruction counts from the compiled shader alone, no GPU run required) and <em>graphics debugging</em> (inspecting resources, draw state and pipeline configuration) — as distinct tools for distinct questions, even though one GUI often bundles more than one of them.</p>
+<p>Common counters worth knowing the name of, not every one of which every tool exposes on every GPU: L1/L2 cache hit rate, cache misses, memory throughput, memory-related stalls, register usage per thread, theoretical and achieved occupancy, the count of eligible warps per cycle, ALU utilization, and active-lane efficiency (Part III). A useful first split when reading these together is <strong>latency-bound versus bandwidth-bound</strong>: a latency-bound pass is waiting on individual requests to come back and would benefit from more parallelism or better hiding; a bandwidth-bound pass is already saturating the memory bus and needs fewer bytes moved, not more warps in flight.</p>
+<p>A concrete, deliberately hypothetical profile:</p>
+<div class="diagram"><pre>GPU Time:          2.5 ms
+L1 Cache Hit Rate: 20%
+L2 Cache Hit Rate: 30%
+Occupancy:         75%
+ALU Utilization:   25%
+Memory Stalls:     High</pre></div>
+<p>Read individually, "20% L1 hit rate" could mean almost anything. Read together — low hit rates at both cache levels, high occupancy, low ALU utilization, memory stalls flagged as high — they point toward one <em>hypothesis</em>: this pass is memory-latency-bound, with plenty of warps resident (75% occupancy) but most of them stalled waiting on cache misses rather than issuing arithmetic. That's a hypothesis to test, not a verdict: the next step is to change one thing — the data layout, the access pattern, the amount of prefetch — and measure again, which is the workflow Part III closes with.</p>
+
+<h2 id="demos">Interactive demonstrations</h2>
+
+<div class="demo" id="occ-demo">
+  <div class="demo-eyebrow">Interactive — occupancy</div>
+  <h4>Occupancy simulator</h4>
+  <p class="demo-intro">One fictional SM: 1,024 registers, 2,048 bytes of shared memory, eight wave slots, four workgroup slots, 32 physical lanes. Matches Scenarios A/B/C above exactly — try the presets.</p>
+  <div class="controls">
+    <label>Threads per workgroup<select id="mt"><option>32</option><option selected>64</option><option>128</option></select></label>
+    <label>Registers per thread<select id="mr"><option selected>4</option><option>8</option><option>16</option></select></label>
+    <label>Shared memory per group<select id="ms"><option>0</option><option selected>256</option><option>512</option><option>1024</option><option>2048</option></select></label>
+  </div>
+  <div class="actions">
+    <button id="preset-a">Preset: Scenario A (100%)</button>
+    <button id="preset-b">Preset: Scenario B (50%)</button>
+    <button id="preset-c">Preset: Scenario C (25%)</button>
+  </div>
+  <div class="stats" id="mst"></div>
+  <div class="labelrow"><strong>Register file</strong><span id="mrl"></span></div>
+  <div class="bar" id="mrb"></div>
+  <div class="labelrow" style="margin-top:12px"><strong>Shared memory</strong><span id="msl"></span></div>
+  <div class="bar" id="msb"></div>
+  <h4 style="font-size:.95rem;margin-top:14px">Resident wave slots</h4>
+  <div class="tokens" id="mw"></div>
+  <pre class="formula" id="mf"></pre>
+  <p class="callout" id="ml"></p>
+  <p class="note">Simplified theoretical occupancy. Real GPUs add allocation granularity and architecture-specific limits; higher occupancy does not guarantee better performance.</p>
+</div>
+
+<div class="demo" id="cache-demo">
+  <div class="demo-eyebrow">Interactive — cache hierarchy</div>
+  <h4>Cache hierarchy simulator</h4>
+  <p class="demo-intro">Request the same read-only buffer element from either fictional SM and watch the path it takes.</p>
+  <div class="actions"><button id="c0">Read from SM 0</button><button id="c1">Read from SM 1</button><button id="cr">Clear caches</button></div>
+  <div class="path" id="cp"><span>SM → L1</span>→<span>Shared L2</span>→<span>VRAM</span></div>
+  <div class="grid2">
+    <div class="box" id="cl0">SM 0 L1: empty</div>
+    <div class="box" id="cl1">SM 1 L1: empty</div>
+    <div class="box" id="cl2">Shared L2: empty</div>
+  </div>
+  <p class="callout" id="cm">Try SM 0, then SM 1, then SM 1 again.</p>
+  <p class="note">Conceptual model: one read-only cache line, no evictions, simplified fill policy.</p>
+</div>
+
+<div class="demo" id="coal-demo">
+  <div class="demo-eyebrow">Interactive — memory coalescing</div>
+  <h4>Memory coalescing simulator</h4>
+  <p class="demo-intro">A 32-thread warp, each lane reading one 4-byte word. Fictional memory transactions move a fixed 128-byte sector at a time (32 words). Compare access patterns and layouts.</p>
+  <div class="actions">
+    <button id="co-contig">Contiguous</button>
+    <button id="co-stride2">Strided ×2</button>
+    <button id="co-stride4">Strided ×4 (AoS, stride 16B)</button>
+    <button id="co-soa">SoA (contiguous)</button>
+    <button id="co-scatter">Scattered</button>
+    <button id="co-repeat">Repeated (broadcast)</button>
+  </div>
+  <div class="stats" id="co-stats"></div>
+  <h4 style="font-size:.9rem;margin-top:10px">32 lanes → sector touched</h4>
+  <div class="tokens" id="co-threads"></div>
+  <h4 style="font-size:.9rem;margin-top:10px">Sectors fetched (128 B each)</h4>
+  <div class="tokens" id="co-sectors"></div>
+  <div class="bar" id="co-bar"></div>
+  <p class="callout" id="co-msg"></p>
+  <p class="note">Fictional, simplified transaction model. Avoid treating these transaction counts as universal hardware behavior — real coalescing rules vary by architecture and cache-line size.</p>
+</div>
+
+<h2 id="refs">References</h2>
+<ul class="refs">
+  <li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA C++ Best Practices Guide</a><span class="src">NVIDIA — memory coalescing, occupancy and shared memory guidance</span></li>
+  <li><a href="https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html">Tuning CUDA Applications for NVIDIA Ampere</a><span class="src">NVIDIA — register and shared-memory limits per SM</span></li>
+  <li><a href="https://gpuopen.com/learn/occupancy-explained/">Occupancy Explained</a><span class="src">AMD GPUOpen</span></li>
+  <li><a href="https://docs.vulkan.org/guide/latest/compute_shaders.html">Vulkan Guide — Compute Shaders</a><span class="src">Khronos Group — shared memory and barriers</span></li>
+  <li><a href="https://developer.nvidia.com/nsight-graphics">NVIDIA Nsight Graphics</a><span class="src">Documentation and hardware counters</span></li>
+  <li><a href="https://devblogs.microsoft.com/pix/hardware-counters-in-gpu-captures/">Hardware Counters in GPU Captures</a><span class="src">Microsoft PIX developer blog</span></li>
+  <li><a href="https://gpuopen.com/rgp/">Radeon GPU Profiler</a><span class="src">AMD GPUOpen</span></li>
+  <li><a href="https://renderdoc.org/">RenderDoc</a><span class="src">Graphics frame-capture and debugging</span></li>
+</ul>
+
+  </article>
+
+  <div class="series-list">
+    <div class="label">Understanding the GPU</div>
+    <ol>
+      <li><a href="understanding-the-gpu-part-1.html">Part I — GPU Architecture: From Software to Hardware</a></li>
+      <li><strong>Part II — GPU Memory, Occupancy &amp; Performance Profiling</strong> <span class="here">(this article)</span></li>
+      <li><a href="understanding-the-gpu-part-3.html">Part III — GPU Execution Efficiency: Branching &amp; Divergence</a></li>
+    </ol>
+  </div>
+  <div class="series-nav">
+    <a href="understanding-the-gpu-part-1.html"><span class="dir">Previous</span><span class="ttl">← Part I — Architecture</span></a>
+    <a class="next" href="understanding-the-gpu-part-3.html"><span class="dir">Next</span><span class="ttl">Part III — Branching &amp; Divergence →</span></a>
+  </div>
+</div>
+
+<footer class="site-footer"><div class="wrap">&copy; 2026 Adrian Rodrigues</div></footer>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+<script>
+// Occupancy simulator (ported from the prototype, + presets)
+(() => {
+  const $ = id => document.getElementById(id);
+  const stat = (a, b) => `<div class="stat"><span>${a}</span><strong>${b}</strong></div>`;
+  function draw() {
+    const t = +$('mt').value, r = +$('mr').value, s = +$('ms').value, w = t / 32;
+    const limits = [Math.floor(1024 / (t * r)), s ? Math.floor(2048 / s) : Infinity, Math.floor(8 / w), 4];
+    const n = Math.min(...limits);
+    const names = ['registers', 'shared memory', 'wave slots', 'workgroup slots'];
+    const lim = names.filter((_, i) => limits[i] === n).join(' + ');
+    const rg = t * r;
+    $('mst').innerHTML = stat('Resident groups', n) + stat('Resident waves', n * w + ' / 8') + stat('Theoretical occupancy', (n * w / 8 * 100) + '%') + stat('Physical lanes', 32);
+    $('mrl').textContent = (n * rg) + ' / 1,024 registers';
+    $('msl').textContent = (n * s) + ' / 2,048 bytes';
+    function bar(id, used, cap) { $(id).innerHTML = used ? Array.from({ length: n }, () => `<i style="width:${100 * used / cap}%" title="One workgroup"></i>`).join('') : ''; }
+    bar('mrb', rg, 1024); bar('msb', s, 2048);
+    $('mw').innerHTML = Array.from({ length: 8 }, (_, i) => `<span class="token" style="${i < n * w ? '' : 'background:transparent;border:1px dashed var(--line)'}">${i < n * w ? 'W' + i : 'Free'}</span>`).join('');
+    $('mf').textContent = `Registers / group = ${t} × ${r} = ${rg}
+Register limit = floor(1024 / ${rg}) = ${limits[0]}
+Shared-memory limit = ${s ? 'floor(2048 / ' + s + ') = ' + limits[1] : 'not limiting'}
+Wave-slot limit = floor(8 / ${w}) = ${limits[2]}
+Resident groups = min(${limits.map(v => v === Infinity ? 'unlimited' : v).join(', ')}) = ${n}
+Occupancy = ${n * w} / 8 = ${(n * w / 8 * 100)}%`;
+    $('ml').textContent = n ? `Limiting resource: ${lim}.` : 'This group cannot fit on the fictional SM; no valid resident launch.';
+  }
+  ['mt', 'mr', 'ms'].forEach(id => $(id).onchange = draw);
+  $('preset-a').onclick = () => { $('mt').value = '64'; $('mr').value = '4'; $('ms').value = '256'; draw(); };
+  $('preset-b').onclick = () => { $('mt').value = '64'; $('mr').value = '8'; $('ms').value = '256'; draw(); };
+  $('preset-c').onclick = () => { $('mt').value = '64'; $('mr').value = '4'; $('ms').value = '2048'; draw(); };
+  draw();
+})();
+
+// Cache hierarchy simulator (ported from the prototype)
+(() => {
+  const $ = id => document.getElementById(id);
+  let l = [false, false], l2 = false;
+  function display() {
+    l.forEach((v, i) => $('cl' + i).textContent = `SM ${i} L1: ${v ? 'cached' : 'empty'}`);
+    $('cl2').textContent = 'Shared L2: ' + (l2 ? 'cached' : 'empty');
+  }
+  function read(i) {
+    const a = l[i], b = l2;
+    const status = a ? ['hit', 'skip', 'skip'] : b ? ['miss', 'hit', 'skip'] : ['miss', 'miss', 'hit'];
+    $('cp').innerHTML = [`SM ${i} L1`, 'Shared L2', 'VRAM'].map((x, j) => `<span class="${status[j]}">${x}${status[j] === 'skip' ? ' · skipped' : j === 2 ? ' · fetched' : ' · ' + status[j]}</span>`).join(' → ');
+    $('cm').textContent = a ? 'L1 hit: local reuse.' : b ? 'L1 miss, L2 hit: reuse across SMs.' : 'L1 and L2 miss: fetch from VRAM.';
+    l[i] = true; l2 = true; display();
+  }
+  $('c0').onclick = () => read(0);
+  $('c1').onclick = () => read(1);
+  $('cr').onclick = () => {
+    l = [false, false]; l2 = false; display();
+    $('cp').innerHTML = '<span>SM → L1</span> → <span>Shared L2</span> → <span>VRAM</span>';
+    $('cm').textContent = 'Caches cleared. Try reading from either SM.';
+  };
+  display();
+})();
+
+// Memory coalescing simulator (new)
+(() => {
+  const $ = id => document.getElementById(id);
+  const SECTOR = 128, WORD = 4;
+  const scatterPerm = [5, 19, 2, 27, 11, 0, 31, 8, 14, 22, 6, 29, 1, 17, 25, 3, 20, 9, 30, 13, 4, 24, 16, 28, 7, 18, 10, 26, 23, 12, 21, 15];
+
+  function addresses(mode) {
+    return Array.from({ length: 32 }, (_, i) => {
+      switch (mode) {
+        case 'contig': return i * WORD;
+        case 'soa': return i * WORD;
+        case 'stride2': return i * WORD * 2;
+        case 'stride4': return i * WORD * 4; // AoS: 16-byte struct, picking one 4-byte field
+        case 'scatter': return scatterPerm[i] * WORD * 7; // spread widely, deterministic
+        case 'repeat': return 0;
+        default: return i * WORD;
+      }
+    });
+  }
+
+  function render(mode, label) {
+    const addrs = addresses(mode);
+    const sectorOf = a => Math.floor(a / SECTOR);
+    const touched = [...new Set(addrs.map(sectorOf))].sort((a, b) => a - b);
+    const transactions = touched.length;
+    const transferred = transactions * SECTOR;
+    const useful = 32 * WORD;
+    const eff = Math.round(100 * useful / transferred);
+
+    const stat = (a, b) => `<div class="stat"><span>${a}</span><strong>${b}</strong></div>`;
+    $('co-stats').innerHTML = stat('Access pattern', label) + stat('Memory transactions', transactions) + stat('Bytes transferred', transferred) + stat('Coalescing efficiency', eff + '%');
+
+    $('co-threads').innerHTML = addrs.map(a => `<span class="token">S${sectorOf(a)}</span>`).join('');
+    $('co-sectors').innerHTML = touched.map(s => `<span class="token" style="background:var(--ok-soft);color:var(--ok)">Sector ${s} <span class="small" style="display:inline">(${addrs.filter(a => sectorOf(a) === s).length} lanes)</span></span>`).join('');
+    $('co-bar').innerHTML = `<i style="width:${eff}%"></i><i style="width:${100 - eff}%;background:var(--pend-soft)"></i>`;
+    $('co-msg').textContent = `${transactions} transaction${transactions > 1 ? 's' : ''} fetched ${transferred} bytes to deliver ${useful} useful bytes (${eff}% efficiency). ` +
+      (transactions === 1 ? 'Every lane’s address falls in one sector — fully coalesced.' :
+       mode === 'repeat' ? 'All lanes hit the same address: one sector covers every lane, but most of its bytes go unused by this warp.' :
+       'Lanes spread across multiple sectors — each extra sector fetched pulls in bytes this warp mostly doesn’t use.');
+  }
+
+  $('co-contig').onclick = () => render('contig', 'Contiguous');
+  $('co-stride2').onclick = () => render('stride2', 'Strided ×2');
+  $('co-stride4').onclick = () => render('stride4', 'AoS, stride 16B');
+  $('co-soa').onclick = () => render('soa', 'SoA, contiguous');
+  $('co-scatter').onclick = () => render('scatter', 'Scattered');
+  $('co-repeat').onclick = () => render('repeat', 'Repeated / broadcast');
+  render('contig', 'Contiguous');
+})();
+</script>
+</body>
+</html>

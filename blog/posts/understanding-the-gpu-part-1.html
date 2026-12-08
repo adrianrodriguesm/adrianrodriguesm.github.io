@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Understanding the GPU — Part I: Architecture, From Software to Hardware · Adrian Rodrigues</title>
+<meta name="description" content="What actually happens inside the GPU when you issue a compute dispatch: workgroups, warps, SMs and execution units, with interactive visualizations and a real RTX 3080 example.">
+<link rel="canonical" href="https://adrianrodriguesm.com/blog/posts/understanding-the-gpu-part-1.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Understanding the GPU — Part I: GPU Architecture, From Software to Hardware">
+<meta property="og:description" content="What actually happens inside the GPU when you issue a compute dispatch: workgroups, warps, SMs and execution units, with interactive visualizations and a real RTX 3080 example.">
+<meta property="og:url" content="https://adrianrodriguesm.com/blog/posts/understanding-the-gpu-part-1.html">
+<meta property="og:site_name" content="Adrian Rodrigues">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Understanding the GPU — Part I: GPU Architecture, From Software to Hardware">
+<meta name="twitter:description" content="What actually happens inside the GPU when you issue a compute dispatch, from workgroups down to execution units.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../article.css">
+<link rel="stylesheet" media="(prefers-color-scheme: light)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-light.min.css">
+<link rel="stylesheet" media="(prefers-color-scheme: dark)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+</head>
+<body>
+<div class="wrap article">
+  <nav class="site-nav">
+    <a class="home" href="../../index.html">&larr; Adrian Rodrigues</a>
+    <a class="back" href="../index.html">All posts</a>
+  </nav>
+
+  <header class="article-head">
+    <div class="series-eyebrow">Understanding the GPU · Part I of III</div>
+    <h1>GPU Architecture: From Software to Hardware</h1>
+    <p class="subtitle">From the logical programming model to the physical hardware.</p>
+    <div class="article-meta">
+      <span>2026-12-08</span>
+      <span>~17 min read</span>
+      <span class="tag">Graphics &amp; GPU Fundamentals</span>
+      <span class="tag">GPU Architecture</span>
+    </div>
+  </header>
+
+  <div class="main-q">
+    <div class="label">Main question</div>
+    <p>What actually happens inside the GPU when we issue a compute dispatch?</p>
+  </div>
+
+  <div class="toc">
+    <div class="label">Contents</div>
+    <ol>
+      <li><a href="#intro">Why bother with architecture</a></li>
+      <li><a href="#logical">The logical programming model</a></li>
+      <li><a href="#physical">The physical hardware model</a></li>
+      <li><a href="#warps">Warps, wavefronts and subgroups</a></li>
+      <li><a href="#simt">SIMD and SIMT</a></li>
+      <li><a href="#residency">Admission and residency</a></li>
+      <li><a href="#scheduling">Warp scheduling and latency hiding</a></li>
+      <li><a href="#real">Real hardware: the RTX 3080</a></li>
+      <li><a href="#demos">Interactive demonstrations</a></li>
+      <li><a href="#refs">References</a></li>
+    </ol>
+  </div>
+
+  <article class="prose" id="post">
+
+<h2 id="intro">Why bother with architecture</h2>
+<p>I write Vulkan compute shaders every week on <a href="https://github.com/adrianrodriguesm/Cerberus-Engine">Cerberus</a>, my own renderer, and in a professional codebase that is GPU-driven end to end: culling, LOD selection and command generation all run on the GPU before a single triangle reaches the rasterizer. For a long time I could write a correct compute shader without being able to say, with any confidence, <em>why</em> one dispatch configuration ran twice as fast as another that did the same arithmetic. I knew the keywords — warp, occupancy, divergence — but I was using them the way you use words you've only ever read, never looked up.</p>
+<p>That gap matters because a compute shader is compiled twice. First by the shader compiler, into instructions. Then, implicitly, by the hardware scheduler, into a schedule of which group of threads runs on which piece of silicon and when. You only write the first compilation. The second one happens whether you understand it or not, and it is where most of the performance you leave on the table actually goes. This series is my attempt to close that gap properly, in writing, so the understanding sticks.</p>
+<p>This first article stays close to the dispatch call: what a GPU admits as work, how it carves that work into hardware-sized pieces, and how those pieces end up executing on real silicon. Parts II and III build on top of it — memory and occupancy, then branching and execution efficiency — using the same fictional GPU throughout so the numbers stay comparable across the series.</p>
+
+<h2 id="logical">The logical programming model</h2>
+<p>Everything starts with a dispatch. In Vulkan, a compute dispatch launches a 1-, 2- or 3-dimensional grid of <strong>workgroups</strong>, and every workgroup contains a fixed number of <strong>shader invocations</strong> — what I'll call <strong>logical threads</strong> for the rest of this series, to keep the word "thread" from quietly drifting between the programming model and the hardware.</p>
+<pre><code class="language-cpp">layout(local_size_x = 64) in;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+}</code></pre>
+<pre><code class="language-cpp">vkCmdDispatch(commandBuffer, 16, 1, 1);</code></pre>
+<p>Here <code>local_size_x = 64</code> fixes the workgroup size at 64 invocations, and the dispatch asks for 16 workgroups along x. That gives:</p>
+<div class="diagram"><pre>16 workgroups × 64 threads = 1,024 logical threads</pre></div>
+<p>Each invocation knows two coordinates: <code>gl_LocalInvocationID</code>, its position inside its own workgroup, and <code>gl_GlobalInvocationID</code>, its position in the whole dispatch. Nothing here mentions hardware. A dispatch of 1,024 logical threads is a complete, well-defined piece of work regardless of whether it runs on an entry-level mobile GPU or a data-center accelerator — the <em>logical</em> model is portable; the mapping onto silicon is not.</p>
+<p>Workgroups exist for a specific reason: invocations inside the same workgroup are guaranteed to be able to collaborate. They can share data through <code>shared</code> memory and synchronize with <code>barrier()</code> (more on this in Part II). Invocations in <em>different</em> workgroups get no such guarantee — the GPU is free to run them in any order, on any available hardware, possibly not even at the same time. That guarantee is also the reason a workgroup has a maximum size: the hardware has to be able to make good on it, which means a workgroup is a logical abstraction with a very physical boundary condition.</p>
+<div class="prose key-distinction"><strong>Key distinction:</strong> a workgroup is a contract about collaboration, not a description of hardware. It says nothing about how many invocations run simultaneously — that's the subject of the rest of this article.</div>
+
+<h2 id="physical">The physical hardware model</h2>
+<p>On the hardware side, a GPU is built from an array of largely independent processors. NVIDIA calls them <strong>Streaming Multiprocessors (SMs)</strong>; AMD calls the equivalent unit a <strong>Compute Unit (CU)</strong> on GCN/RDNA or a <strong>Workgroup Processor (WGP)</strong> on RDNA2+. Each one is a complete, self-contained execution resource with its own schedulers, register file, shared memory, L1 cache and arithmetic hardware. A GPU with many SMs is, architecturally, many small processors sharing a memory system — closer to a cluster-on-a-chip than to a single wide CPU core.</p>
+<p>Inside one SM, a few components matter for this article:</p>
+<div class="tree">
+  <div class="col"><h4>Logical model</h4><ul><li>Dispatch</li><li>Workgroups</li><li>Warps / subgroups</li><li>Logical threads</li></ul></div>
+  <div class="col"><h4>Physical hardware</h4><ul><li>GPU</li><li>Streaming Multiprocessors</li><li>Warp schedulers</li><li>Register file</li><li>Shared memory</li><li>L1 cache</li><li>Execution units</li></ul></div>
+</div>
+<p><strong>Warp schedulers</strong> decide, every cycle, which group of threads issues its next instruction. The <strong>register file</strong> holds every resident thread's private values — it's large, but it's finite, and it's shared out among whatever is currently resident (Part II covers this in detail). <strong>Shared memory</strong> is a fast, programmer-managed scratchpad local to the SM, allocated per workgroup. <strong>Execution units</strong> — NVIDIA's CUDA Cores among them — are the actual arithmetic lanes: the hardware that does the add, the multiply, the fused-multiply-add.</p>
+<p>The GPU's job, at a level above any single SM, is to take the pool of pending workgroups from a dispatch and hand them to whichever SMs have room. "Room" is a resource question — registers, shared memory and scheduling slots, not just raw arithmetic throughput — which is exactly why a workgroup is admitted as a whole unit or not at all, never partially.</p>
+
+<h2 id="warps">Warps, wavefronts and subgroups</h2>
+<p>A workgroup is not executed invocation-by-invocation, and it is not executed all at once either. The hardware splits it into fixed-size groups that are scheduled together. NVIDIA calls this group a <strong>warp</strong>, fixed at 32 threads on every CUDA-capable GPU to date. AMD calls it a <strong>wavefront</strong>, and — unusually for the industry — lets the compiler choose its width: <strong>Wave32</strong> or <strong>Wave64</strong> depending on the architecture and the shader. Vulkan's architecture-neutral name for this same concept is a <strong>subgroup</strong>, queryable at runtime via <code>VkPhysicalDeviceSubgroupProperties</code>.</p>
+<p>A workgroup is split into however many warps are needed to cover it:</p>
+<div class="diagram"><pre>64-thread workgroup + Wave32  = 2 waves
+64-thread workgroup + Wave64  = 1 wave
+ 8-thread workgroup + Warp32  = 1 warp, only 8 of 32 lanes active</pre></div>
+<p>That last line matters. If your workgroup size doesn't divide evenly into the warp size, the last warp is launched anyway, with the unused lane positions simply masked off for the whole warp's lifetime. They still occupy a lane slot on the execution unit; they just never retire useful work. An 8-thread workgroup on Warp32 hardware wastes 75% of every warp it creates, for the entire dispatch.</p>
+<p>It's tempting to ask why the GPU doesn't just borrow those 24 empty lane positions from a <em>different</em>, unrelated workgroup to keep the warp full. It doesn't, because a warp is the scheduler's atomic unit of control flow and program-counter state: every thread in it shares one instruction stream, one call stack, one set of active-lane-mask bookkeeping. Mixing invocations from two different workgroups into one warp would mean two different workgroups sharing one program counter and one divergence stack — the two workgroups would have to execute in lockstep forever, including their barriers and their shared-memory layout. The hardware would gain nothing and lose the independence that makes workgroups useful in the first place.</p>
+<p>Because of this, choosing a workgroup size that's a multiple of the subgroup size — 32, 64, 128 — is a reasonable default: it avoids guaranteed waste in the last warp. It is not, however, a universal optimization rule. A workgroup size chosen for subgroup alignment but wrong for shared-memory or register pressure (Part II) can still perform worse than a size that leaves some lanes idle. Treat it as a tie-breaker, not a target.</p>
+
+<h2 id="simt">SIMD and SIMT</h2>
+<p>SIMD — Single Instruction, Multiple Data — is the classical model where one instruction stream operates on a wide data vector, and every lane in that vector is assumed active. GPUs implement something close to SIMD at the hardware level but expose a different programming model, which NVIDIA named <strong>SIMT</strong>: Single Instruction, Multiple <em>Threads</em>. The difference is bookkeeping: SIMT gives every lane the illusion of an independent thread with its own program counter and its own control flow, and the hardware reconciles that illusion with an underlying SIMD execution unit through active-lane masks (the subject of Part III).</p>
+<p>A second, easily-conflated distinction sits one level down: the warp's <em>logical</em> width doesn't have to equal the execution unit's <em>physical</em> width. A 32-wide warp can be issued to an execution unit that only has, say, 16 physical arithmetic lanes — the hardware just processes the warp in two physical passes for that instruction.</p>
+<div class="demo" id="phys-demo">
+  <div class="demo-eyebrow">Interactive — physical execution width</div>
+  <h4>One warp, three possible execution widths</h4>
+  <p class="demo-intro">A fixed 32-thread warp, issued to an execution unit with a given number of physical arithmetic lanes. Watch how many conceptual portions a single arithmetic instruction takes.</p>
+  <div class="controls">
+    <label>Physical lanes per unit
+      <select id="pw-lanes"><option>8</option><option>16</option><option selected>32</option></select>
+    </label>
+  </div>
+  <div class="lanes" id="pw-lanes-view"></div>
+  <p class="callout" id="pw-msg"></p>
+  <p class="note">Educational model: a single simple arithmetic instruction, no mixed latencies, no dual-issue. Real hardware may pipeline or dual-issue in ways this model does not represent.</p>
+</div>
+<p>This is why "warp size" and "number of CUDA Cores per SM" are not interchangeable facts, even though people (myself included, for a while) use them as if they were. The warp is a scheduling and control-flow unit; the physical lane count is a throughput number. An SM can be warp-32 and still issue that warp's arithmetic over several physical passes if it has fewer than 32 lanes of the relevant type available that cycle — which, as we'll see in the RTX 3080 example, is closer to how real Ampere SMs actually work for some instruction types than most summaries let on.</p>
+
+<h2 id="residency">Admission and residency</h2>
+<p>A dispatch of a few million logical threads does not require a few million-wide piece of hardware. The GPU maintains three buckets of work:</p>
+<div class="tree">
+  <div class="col"><h4>Pending</h4><ul><li>Workgroups queued for the dispatch</li><li>Not yet assigned to any SM</li><li>No resources held</li></ul></div>
+  <div class="col"><h4>Resident</h4><ul><li>Admitted to a specific SM</li><li>Holding registers &amp; shared memory</li><li>Not necessarily running this cycle</li></ul></div>
+  <div class="col"><h4>Executing</h4><ul><li>A resident warp issuing an instruction right now</li><li>At most one per scheduler slot per cycle</li></ul></div>
+</div>
+<p>A workgroup becomes resident only when an SM has enough free registers, shared memory and scheduling slots to hold <em>all</em> of it — admission is all-or-nothing, never partial. Once resident, it stays resident (holding its resources) until every warp in it has finished, even during cycles where none of its warps are actually issuing an instruction. The remaining pending workgroups simply wait; there is always more logical work queued than any GPU can run at once for a reasonably sized dispatch, and that's by design, not a shortfall.</p>
+<p>The payoff for being able to hold many resident warps without running all of them every cycle is latency hiding, which is the subject of the next section — and the entire reason occupancy (Part II) is worth measuring at all.</p>
+
+<h2 id="scheduling">Warp scheduling and latency hiding</h2>
+<p>Take a shader doing the simplest possible dependent sequence:</p>
+<pre><code class="language-cpp">uint value = InputBuffer[index];
+uint result = value * 2;</code></pre>
+<p>The multiply cannot issue until the load returns. A memory load from VRAM takes hundreds of cycles — an eternity next to a one-cycle multiply. If the GPU had only one resident warp, it would sit idle for those hundreds of cycles doing nothing, because there would be nothing else eligible to run.</p>
+<p>This is precisely why SMs hold many warps resident at once. While warp A waits on its load, warp A is <strong>stalled</strong>: resident, holding its registers, but not eligible to issue. If warp B, C and D are also resident and have an instruction ready to go, the scheduler picks one of them — <strong>eligible</strong> warps — and issues its instruction instead. The execution unit is kept busy with warp B's useful work while warp A's memory request is still in flight. This is <strong>latency hiding</strong>: covering the wait time of one unit of work with the useful work of another.</p>
+<div class="prose key-distinction"><strong>Key distinction:</strong> latency hiding does not make the original memory request return any faster. The load that warp A issued still takes exactly as long. What changes is whether the execution unit sat idle during that wait — latency hiding is a throughput technique, not a latency fix.</div>
+<p>The simulator below makes the vocabulary concrete: <strong>resident</strong> warps are the ones holding SM resources; <strong>eligible</strong> warps are resident warps with an instruction ready to issue right now; <strong>stalled</strong> warps are resident but blocked on a dependency. Every cycle, the scheduler can issue at most one instruction per warp scheduler, chosen among the eligible set.</p>
+
+<h2 id="real">Real hardware: the RTX 3080</h2>
+<p>Enough with the fictional GPU — here is a real one, checked against NVIDIA's own GA102 whitepaper and CUDA documentation. The GeForce RTX 3080 10GB uses the GA102 die (Ampere architecture) with:</p>
+<div class="diagram"><pre>68   Streaming Multiprocessors
+8,704  FP32-capable CUDA Cores        (128 per SM × 68 SMs)
+4    processing partitions per SM
+4    warp schedulers per SM           (one per partition)
+32   threads per warp
+48   maximum resident warps per SM    (compute capability 8.6)
+1,536  maximum resident threads per SM (48 warps × 32 threads)</pre></div>
+<p>Multiply the per-SM residency limit by the SM count:</p>
+<div class="diagram"><pre>68 SMs × 48 warps × 32 threads = 104,448</pre></div>
+<p>That number, 104,448, is the chip's <em>architectural maximum</em> for resident logical threads — the absolute ceiling the hardware's bookkeeping can hold at once across every SM, assuming every SM could actually afford 48 full warps simultaneously on registers and shared memory, which in practice a real shader's resource usage will rarely let it reach (Part II quantifies exactly why). It is a residency limit, not a throughput number, and it is easy to conflate with the 8,704 CUDA Core count — don't. The CUDA Core count says how many FP32 arithmetic lanes exist in total across the chip; the resident-thread limit says how many logical threads the scheduler's bookkeeping can track as "in flight" at once, most of them waiting their turn or waiting on memory rather than issuing an arithmetic instruction this cycle. Arithmetic throughput and logical-thread residency answer two different questions, and a GPU's real performance envelope is shaped by both at once.</p>
+
+<h2 id="demos">Interactive demonstrations</h2>
+
+<div class="demo" id="arch-demo">
+  <div class="demo-eyebrow">Interactive — dispatch → workgroups → waves</div>
+  <h4>Workgroup, wave and scheduling visualizer</h4>
+  <p class="demo-intro">Change the logical workload, then step through an illustrative admission sequence onto two fictional SMs with four resident wave slots each.</p>
+  <div class="controls">
+    <label>Workgroups<select id="ag"><option>4</option><option selected>6</option><option>8</option><option>12</option></select></label>
+    <label>Threads per group<select id="at"><option>8</option><option>32</option><option selected>64</option><option>128</option></select></label>
+    <label>Wave size<select id="aw"><option selected>32</option><option>64</option></select></label>
+    <label>Physical lanes per execution unit<select id="ap"><option>8</option><option>16</option><option selected>32</option></select></label>
+  </div>
+  <div class="stats" id="ast"></div>
+  <h4 style="font-size:.95rem">One workgroup: logical wave slots</h4>
+  <div id="awaves"></div>
+  <p id="aphys" class="callout"></p>
+  <h4 style="font-size:.95rem">Two fictional SMs · four resident wave slots each</h4>
+  <div class="box pending"><strong class="small">Pending workgroups</strong><div class="tokens" id="aq"></div></div>
+  <div class="grid2" id="asms"></div>
+  <div class="box done"><strong class="small">Completed workgroups</strong><div class="tokens" id="adone"></div></div>
+  <div class="actions"><button id="astep">Complete next group →</button><button id="areset">Reset</button></div>
+  <p class="note">Educational model: one execution unit per SM, no register or shared-memory limits here (Part II adds those). Groups are admitted whole; each step completes a group, not a clock cycle.</p>
+</div>
+
+<div class="demo" id="lat-demo">
+  <div class="demo-eyebrow">Interactive — scheduling &amp; latency hiding</div>
+  <h4>Warp scheduling and latency-hiding simulator</h4>
+  <p class="demo-intro">Several resident warps, each running <code>load → multiply → multiply</code>. The memory load stalls a warp for a fixed number of cycles before its dependent instruction can issue. Step through cycles and watch the scheduler pick another eligible warp while one is stalled.</p>
+  <div class="controls">
+    <label>Resident warps<select id="lw-count"><option>1</option><option selected>3</option><option>4</option></select></label>
+    <label>Memory latency (cycles)<select id="lw-lat"><option>2</option><option selected>4</option><option>8</option></select></label>
+  </div>
+  <div class="actions"><button id="lw-step">Advance one cycle →</button><button id="lw-play">▶ Auto-advance</button><button id="lw-reset">Reset</button></div>
+  <div class="stats" id="lw-stats"></div>
+  <div class="timeline" id="lw-timeline"></div>
+  <p class="callout" id="lw-msg"></p>
+  <p class="note">Educational scheduling model, not a hardware timing simulator: one instruction issues per cycle total, chosen round-robin among eligible warps. Real schedulers, instruction mixes and memory subsystems are far more complex.</p>
+</div>
+
+<h2 id="refs">References</h2>
+<ul class="refs">
+  <li><a href="https://images.nvidia.com/aem-dam/en-zz/Solutions/geforce/ampere/pdf/NVIDIA-ampere-GA102-GPU-Architecture-Whitepaper-V1.pdf">NVIDIA Ampere GA102 GPU Architecture Whitepaper</a><span class="src">NVIDIA, 2020 — SM count, CUDA Core count and SM partition structure for GA102</span></li>
+  <li><a href="https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html">Tuning CUDA Applications for NVIDIA Ampere</a><span class="src">NVIDIA CUDA Toolkit Documentation — resident-warp limits for compute capability 8.6</span></li>
+  <li><a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#compute-capabilities">CUDA C++ Programming Guide — Compute Capabilities</a><span class="src">NVIDIA — per-architecture technical specification tables</span></li>
+  <li><a href="https://docs.vulkan.org/guide/latest/compute_shaders.html">Vulkan Guide — Compute Shaders</a><span class="src">Khronos Group</span></li>
+  <li><a href="https://docs.vulkan.org/guide/latest/subgroups.html">Vulkan Guide — Subgroups</a><span class="src">Khronos Group</span></li>
+  <li><a href="https://gpuopen.com/learn/occupancy-explained/">Occupancy Explained</a><span class="src">AMD GPUOpen — Wave32/Wave64 and occupancy on RDNA</span></li>
+</ul>
+
+  </article>
+
+  <div class="series-list">
+    <div class="label">Understanding the GPU</div>
+    <ol>
+      <li><strong>Part I — GPU Architecture: From Software to Hardware</strong> <span class="here">(this article)</span></li>
+      <li><a href="understanding-the-gpu-part-2.html">Part II — GPU Memory, Occupancy &amp; Performance Profiling</a></li>
+      <li><a href="understanding-the-gpu-part-3.html">Part III — GPU Execution Efficiency: Branching &amp; Divergence</a></li>
+    </ol>
+  </div>
+  <div class="series-nav">
+    <span></span>
+    <a class="next" href="understanding-the-gpu-part-2.html"><span class="dir">Next</span><span class="ttl">Part II — Memory, Occupancy &amp; Profiling →</span></a>
+  </div>
+</div>
+
+<footer class="site-footer"><div class="wrap">&copy; 2026 Adrian Rodrigues</div></footer>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+<script>
+// Demo 1: physical execution width
+(() => {
+  const $ = id => document.getElementById(id);
+  function draw() {
+    const p = +$('pw-lanes').value;
+    $('pw-lanes-view').innerHTML = Array.from({ length: 32 }, () => '<span class="lane a"></span>').join('');
+    const portions = Math.ceil(32 / p);
+    $('pw-msg').textContent = `A 32-thread warp on a ${p}-lane execution unit is processed in ${portions} conceptual portion${portions > 1 ? 's' : ''} for one simple arithmetic instruction. The warp's logical width (32) doesn't change — only how many physical passes it takes to cover it.`;
+  }
+  $('pw-lanes').addEventListener('change', draw);
+  draw();
+})();
+
+// Demo 2: workgroup / wave / scheduling (ported from the prototype)
+(() => {
+  const $ = id => document.getElementById(id);
+  let q = [], sms = [[], []], done = [], turn = 0;
+  const stat = (a, b) => `<div class="stat"><span>${a}</span><strong>${b}</strong></div>`;
+  const token = n => `<span class="token">WG ${n}</span>`;
+  const waves = () => Math.ceil(+$('at').value / +$('aw').value);
+  function fill() {
+    const w = waves();
+    sms.forEach(s => { while (q.length && (s.length + 1) * w <= 4) s.push(q.shift()); });
+  }
+  function draw() {
+    const g = +$('ag').value, t = +$('at').value, w = +$('aw').value, p = +$('ap').value, k = waves();
+    const res = sms.reduce((n, s) => n + s.length * k, 0);
+    $('ast').innerHTML = stat('Logical threads', g * t) + stat('Waves per workgroup', k) + stat('Total waves', g * k) + stat('Resident waves', res + ' / 8');
+    $('awaves').innerHTML = Array.from({ length: k }, (_, j) =>
+      `<div class="small">Wave ${j} · ${Math.min(w, t - j * w)} / ${w} active logical slots</div><div class="lanes">${Array.from({ length: w }, (_, i) => `<span class="lane ${j * w + i < t ? 'a' : 'off'}"></span>`).join('')}</div>`
+    ).join('');
+    $('aphys').textContent = `A full ${w}-thread wave on a ${p}-lane unit is processed in ${Math.ceil(w / p)} conceptual portion(s) for a simple arithmetic instruction. Logical wave size is unchanged.`;
+    $('aq').innerHTML = q.map(token).join('') || '<span class="small">None</span>';
+    $('adone').innerHTML = done.map(token).join('') || '<span class="small">None yet</span>';
+    $('asms').innerHTML = sms.map((s, i) => `<div class="box"><strong class="small">SM ${i}</strong><div class="small">${s.length * k} / 4 wave slots · ${s.length * k / 4 * 100}% occupancy</div><div class="tokens">${s.map(n => token(n) + `<span class="small">${k} wave${k > 1 ? 's' : ''}</span>`).join('') || '<span class="small">Idle</span>'}</div></div>`).join('');
+    $('astep').disabled = !sms.some(s => s.length);
+  }
+  function reset() {
+    q = Array.from({ length: +$('ag').value }, (_, i) => i);
+    sms = [[], []]; done = []; turn = 0; fill(); draw();
+  }
+  ['ag', 'at', 'aw', 'ap'].forEach(id => $(id).addEventListener('change', reset));
+  $('areset').onclick = reset;
+  $('astep').onclick = () => {
+    const i = sms[turn % 2].length ? turn % 2 : 1 - turn % 2;
+    if (sms[i].length) done.push(sms[i].shift());
+    turn = i + 1; fill(); draw();
+  };
+  reset();
+})();
+
+// Demo 3: warp scheduling & latency hiding
+(() => {
+  const $ = id => document.getElementById(id);
+  let warps = [], cycle = 0, issued = 0, idleCycles = 0, history = [], playing = null;
+  const PROGRAM = ['load', 'mul', 'mul'];
+
+  function makeWarps() {
+    const n = +$('lw-count').value;
+    warps = Array.from({ length: n }, () => ({ pc: 0, stallUntil: -1, done: false }));
+    cycle = 0; issued = 0; idleCycles = 0; history = Array.from({ length: n }, () => []);
+  }
+
+  function step() {
+    if (warps.every(w => w.done)) return;
+    const lat = +$('lw-lat').value;
+    // eligible: not done, not stalled
+    let pick = -1;
+    for (let k = 0; k < warps.length; k++) {
+      const i = (cycle + k) % warps.length;
+      const w = warps[i];
+      if (!w.done && w.stallUntil <= cycle) { pick = i; break; }
+    }
+    warps.forEach((w, i) => {
+      if (i === pick) {
+        const instr = PROGRAM[w.pc];
+        history[i].push(instr === 'load' ? 'run' : 'run');
+        w.pc++;
+        if (instr === 'load') w.stallUntil = cycle + 1 + lat;
+        if (w.pc >= PROGRAM.length) w.done = true;
+        issued++;
+      } else if (w.done) {
+        history[i].push('idle');
+      } else if (w.stallUntil > cycle) {
+        history[i].push('stall');
+      } else {
+        history[i].push('idle');
+      }
+    });
+    if (pick === -1) idleCycles++;
+    cycle++;
+    draw();
+  }
+
+  function state(w) {
+    if (w.done) return 'Done';
+    if (w.stallUntil > cycle) return 'Stalled';
+    return 'Eligible';
+  }
+
+  function draw() {
+    const stat = (a, b) => `<div class="stat"><span>${a}</span><strong>${b}</strong></div>`;
+    $('lw-stats').innerHTML = stat('Cycle', cycle) + stat('Instructions issued', issued) + stat('Idle cycles', idleCycles) + stat('Utilization', cycle ? Math.round(100 * (cycle - idleCycles) / cycle) + '%' : '—');
+    $('lw-timeline').innerHTML = warps.map((w, i) =>
+      `<div class="trow"><span class="lbl">W${i} · ${state(w)}</span><div class="tcells">${history[i].map(h => `<div class="tcell ${h}"></div>`).join('') || '<span class="small">—</span>'}</div></div>`
+    ).join('');
+    const allDone = warps.every(w => w.done);
+    $('lw-msg').textContent = allDone
+      ? `All warps finished in ${cycle} cycles with ${issued} instructions issued and ${idleCycles} fully idle cycle(s) — the scheduler covered each load's latency with another warp's work whenever one was eligible.`
+      : 'Step through cycles: a stalled warp (orange) is waiting on its load; the scheduler issues from another eligible warp instead of leaving the unit idle.';
+    $('lw-step').disabled = allDone;
+  }
+
+  $('lw-step').onclick = step;
+  $('lw-reset').onclick = () => { stopPlay(); makeWarps(); draw(); };
+  ['lw-count', 'lw-lat'].forEach(id => $(id).addEventListener('change', () => { stopPlay(); makeWarps(); draw(); }));
+  function stopPlay() { if (playing) { clearInterval(playing); playing = null; $('lw-play').textContent = '▶ Auto-advance'; } }
+  $('lw-play').onclick = () => {
+    if (playing) { stopPlay(); return; }
+    $('lw-play').textContent = '⏸ Pause';
+    playing = setInterval(() => { if (warps.every(w => w.done)) { stopPlay(); return; } step(); }, 500);
+  };
+  makeWarps(); draw();
+})();
+</script>
+</body>
+</html>
